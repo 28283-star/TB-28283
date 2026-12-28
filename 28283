@@ -1,0 +1,238 @@
+// =========================================================
+// ตั้งค่าการเชื่อมต่อฐานข้อมูล (Google Sheets & Google Drive)
+// ระบบบันทึกผลงานและกิจกรรม (E-Portfolio Tracker - ชุด C)
+// =========================================================
+const SHEET_ID   = '1q95HDROJzXR-FzOTey0hvYpGUdssYs8QmubQN19gqT8';
+const FOLDER_ID  = '179UofPRp7cejOBpYW7h8PtZ6RhNvbkOm';
+const SHEET_NAME = 'tbl_portfolio';
+const TIMEZONE   = 'Asia/Bangkok';
+
+// หัวคอลัมน์เริ่มต้น (ระบบจะสร้างให้อัตโนมัติหากชีตยังว่างอยู่)
+const DEFAULT_HEADERS = [
+  'id',
+  'created_at',
+  'activity_name',
+  'category',
+  'activity_date',
+  'hours',
+  'role_award',
+  'reflection',
+  'file_url',
+  'status'
+];
+
+// =========================================================
+// 1. READ (GET): ดึงข้อมูลทั้งหมดจาก Google Sheets ส่งกลับเป็น JSON
+// =========================================================
+function doGet(e) {
+  try {
+    const ss = SpreadsheetApp.openById(SHEET_ID);
+    const sheet = getTargetSheet_(ss);
+    const values = sheet.getDataRange().getValues();
+
+    if (values.length <= 1) {    }
+
+    const headers = values[0].map(h => String(h).trim());
+    const rows = [];
+
+    for (let r = 1; r < values.length; r++) {
+      const row = values[r];
+      const hasContent = row.some(cell => cell !== '' && cell !== null && cell !== undefined);
+      if (!hasContent) continue;
+
+      const item = {};
+      headers.forEach((h, i) => {
+        if (!h) return;
+        const val = row[i];
+        if (val instanceof Date) {
+          const fmt = (h === 'activity_date') ? 'yyyy-MM-dd' : 'yyyy-MM-dd HH:mm:ss';
+          item[h] = Utilities.formatDate(val, TIMEZONE, fmt);
+        } else {
+          item[h] = val;
+        }
+      });
+      rows.push(item);
+    }
+
+    // เรียงรายการล่าสุดขึ้นก่อน
+    return jsonResponse({ status: 'success', data: rows.reverse() });
+  } catch (err) {
+    return jsonResponse({ status: 'error', message: err.toString() });
+  }
+}
+
+// =========================================================
+// 2. CREATE & UPDATE (POST): บันทึกผลงาน + อัปโหลดไฟล์ / อัปเดตสถานะ
+// =========================================================
+function doPost(e) {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(15000)) {
+    return jsonResponse({
+      status: 'error',
+      message: 'ระบบกำลังบันทึกข้อมูลอื่นอยู่ กรุณาลองใหม่อีกครั้ง'
+    });
+  }
+
+  try {
+    if (!e || !e.postData || !e.postData.contents) {
+      return jsonResponse({
+        status: 'error',
+        message: 'ไม่พบข้อมูลที่ส่งเข้ามา (empty POST body)'
+      });
+    }
+
+    const ss = SpreadsheetApp.openById(SHEET_ID);
+    const sheet = getTargetSheet_(ss);
+    const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0]
+      .map(h => String(h).trim());
+    const payload = JSON.parse(e.postData.contents);
+
+    // กรณีสั่งอัปเดตสถานะ (action = 'updateStatus')
+    if (payload.action === 'updateStatus') {
+      if (!payload.id) {
+        return jsonResponse({
+          status: 'error',
+          message: 'กรุณาระบุรหัสข้อมูล (id) ที่ต้องการอัปเดต'
+        });
+      }
+
+      const data = sheet.getDataRange().getValues();
+      const idCol = headers.indexOf('id');
+      const statusCol = headers.indexOf('status');
+
+      if (idCol === -1 || statusCol === -1) {
+        return jsonResponse({
+          status: 'error',
+          message: 'ไม่พบคอลัมน์ id หรือ status ในหัวตารางแถวที่ 1'
+        });
+      }
+
+      for (let r = 1; r < data.length; r++) {
+        if (String(data[r][idCol]).trim() === String(payload.id).trim()) {
+          sheet.getRange(r + 1, statusCol + 1).setValue(payload.status || '');
+          return jsonResponse({
+            status: 'success',
+            message: 'อัปเดตสถานะเรียบร้อยแล้ว',
+            id: payload.id,
+            newStatus: payload.status
+          });
+        }
+      }
+
+      return jsonResponse({
+        status: 'error',
+        message: 'ไม่พบรหัสข้อมูลที่ต้องการอัปเดต: ' + payload.id
+      });
+    }
+
+    // กรณีสร้างรายการใหม่ (CREATE)
+    if (!payload.id) {
+      payload.id = generateNextId_(sheet, headers);
+    }
+    if (!payload.created_at) {
+      payload.created_at = Utilities.formatDate(new Date(), TIMEZONE, 'yyyy-MM-dd HH:mm:ss');
+    }
+    if (!payload.status) {
+      payload.status = 'บันทึกแล้ว';
+    }
+
+    // อัปโหลดไฟล์/รูปภาพ Base64 เข้าโฟลเดอร์ data ใน Google Drive
+    if (payload.file_base64 && payload.file_name) {
+      const folder = DriveApp.getFolderById(FOLDER_ID);
+      const base64Str = String(payload.file_base64);
+      const cleanBase64 = base64Str.indexOf(',') > -1 ? base64Str.split(',')[1] : base64Str;
+      const decoded = Utilities.base64Decode(cleanBase64);
+
+      const safeName = String(payload.file_name).trim().replace(/[\\/:*?"<>|]/g, '_');
+      const uniqueName = payload.id + '_' + safeName;
+      const blob = Utilities.newBlob(
+        decoded,
+        payload.file_type || 'application/octet-stream',
+        uniqueName
+      );
+
+      const file = folder.createFile(blob);
+      file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+
+      payload.file_url = 'https://drive.google.com/thumbnail?id=' + file.getId() + '&sz=w1000';
+      payload.file_link = file.getUrl();
+    } else {
+      payload.file_url = payload.file_url || '';
+    }
+
+    // จัดเรียงข้อมูลตามลำดับหัวคอลัมน์จริงในแถวที่ 1
+    const newRow = headers.map(h => {
+      if (!h) return '';
+      const val = payload[h];
+      if (val === undefined || val === null) return '';
+      if (h === 'hours' && val !== '') {
+        const num = Number(val);
+        return isNaN(num) ? val : num;
+      }
+      return val;
+    });
+
+    sheet.appendRow(newRow);
+
+    return jsonResponse({
+      status: 'success',
+      message: 'บันทึกข้อมูลและไฟล์เรียบร้อยแล้ว',
+      record: payload
+    });
+  } catch (err) {
+    return jsonResponse({ status: 'error', message: err.toString() });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// =========================================================
+// 3. ฟังก์ชันทดสอบและขอสิทธิ์ก่อน Deploy (เลือก testSetup แล้วกด Run 1 ครั้ง)
+// =========================================================
+function testSetup() {
+  const ss = SpreadsheetApp.openById(SHEET_ID);
+  const sheet = getTargetSheet_(ss);
+  const folder = DriveApp.getFolderById(FOLDER_ID);
+  Logger.log('✅ Sheet: ' + ss.getName() + ' | แท็บ: ' + sheet.getName());
+  Logger.log('✅ Drive Folder: ' + folder.getName());
+  Logger.log('✅ หัวคอลัมน์แถวที่ 1: ' + sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0].join(', '));
+}
+
+// =========================================================
+// ฟังก์ชันช่วยเหลือภายใน (Internal Helpers)
+// =========================================================
+function getTargetSheet_(ss) {
+  let sheet = ss.getSheetByName(SHEET_NAME);
+  if (!sheet) {
+    sheet = ss.insertSheet(SHEET_NAME);
+  }
+  if (sheet.getLastRow() === 0 || sheet.getLastColumn() === 0) {
+    sheet.getRange(1, 1, 1, DEFAULT_HEADERS.length).setValues([DEFAULT_HEADERS]);
+    sheet.setFrozenRows(1);
+  }
+  return sheet;
+}
+
+function generateNextId_(sheet, headers) {
+  const idCol = headers.indexOf('id');
+  const lastRow = sheet.getLastRow();
+  if (idCol === -1 || lastRow <= 1) {
+    return 'REC-001';
+  }
+  const idValues = sheet.getRange(2, idCol + 1, lastRow - 1, 1).getValues();
+  let maxNum = 0;
+  idValues.forEach(r => {
+    const match = String(r[0]).match(/(\d+)$/);
+    if (match) {
+      const num = parseInt(match[1], 10);
+      if (num > maxNum) maxNum = num;
+    }
+  });
+  return 'REC-' + String(maxNum + 1).padStart(3, '0');
+}
+
+function jsonResponse(obj) {
+  return ContentService
+    .createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
